@@ -81,6 +81,14 @@ audio{width:100%;margin-top:4px}
 .toast.on{opacity:1}
 .foot{color:var(--mute);font-size:13px;margin-top:20px}
 [hidden]{display:none!important}
+dialog{border:1px solid var(--line);border-radius:18px;background:var(--panel);color:var(--ink);padding:22px;width:min(460px,calc(100% - 32px));box-shadow:0 20px 60px #0005}
+dialog::backdrop{background:#0007}
+dialog h3{margin:0 0 8px;font-size:20px}
+dialog p{margin:0 0 12px;font-size:15px}
+dialog label{display:flex;gap:10px;align-items:flex-start;margin:10px 0;font-size:15px}
+dialog input[type=checkbox]{width:20px;height:20px;min-height:0;margin-top:2px;flex:none;accent-color:var(--acc)}
+.warnText{color:#c43c00;font-weight:500}
+.dlgBtns{display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end;margin-top:18px}
 .ai{margin-top:28px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:clamp(16px,2.6vw,28px);display:grid;gap:14px}
 .ai h2{font-size:20px;margin:0}
 .aiRow{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
@@ -130,6 +138,7 @@ details.key[open]{display:grid;gap:10px}
       <button class="primary" id="btnStart">● 録音開始</button>
       <button id="btnPause" disabled>一時停止</button>
       <button id="btnStop" disabled>■ 停止</button>
+      <button id="btnReset" title="すべてを消して最初の状態に戻す">↺ リセット</button>
     </div>
     <div class="opts">
       <label><input type="checkbox" id="optTab"> オンライン会議の相手の声も録音（画面/タブ共有の音声）</label>
@@ -188,9 +197,22 @@ details.key[open]{display:grid;gap:10px}
     <div id="aiOut" hidden></div>
   </section>
 
-  <p class="foot">文字起こしはブラウザの音声認識（Chrome / Edge 推奨）を使います。各行の文字はクリックして修正でき、時刻をクリックするとその位置から録音を再生します。文字起こしはこのブラウザに自動保存されます。音声はページを閉じると消えるので、停止後に「音声保存」で保存してください（WAVはどのプレーヤーでも再生できます。iPhoneでは共有画面から「ファイルに保存」を選びます）。「メールで送る」を押すと、要約と文字起こしを入れたメールの作成画面が開きます（送信はご自身で行います）。話者は押して切り替え、選択中の話者をもう一度押すと名前の変更・削除ができます（パソコンでは数字キー 1〜9 でも切り替えられます）。</p>
+  <p class="foot">文字起こしはブラウザの音声認識（Chrome / Edge 推奨）を使います。各行の文字はクリックして修正でき、時刻をクリックするとその位置から録音を再生します。文字起こしはこのブラウザに自動保存されます。音声はページを閉じると消えるので、停止後に「音声保存」で保存してください（WAVはどのプレーヤーでも再生できます。iPhoneでは共有画面から「ファイルに保存」を選びます）。「↺ リセット」で、文字起こし・要約・音声を消して最初の状態に戻せます。「メールで送る」を押すと、要約と文字起こしを入れたメールの作成画面が開きます（送信はご自身で行います）。話者は押して切り替え、選択中の話者をもう一度押すと名前の変更・削除ができます（パソコンでは数字キー 1〜9 でも切り替えられます）。</p>
 </div>
 <div class="toast" id="toast"></div>
+<dialog id="resetDlg" aria-labelledby="resetTtl">
+  <form method="dialog">
+    <h3 id="resetTtl">リセットしますか？</h3>
+    <p>今の<b>文字起こし・AI要約・録音した音声・会議名</b>を消して、最初の状態に戻します。元には戻せません。</p>
+    <p id="resetWarn" class="warnText" hidden></p>
+    <label><input type="checkbox" id="rsSpk"> 話者名も最初の状態（話者A・話者B）に戻す</label>
+    <label><input type="checkbox" id="rsAll"> APIキー・送付先などの設定も消す（共用の端末で使い終わったときなど）</label>
+    <div class="dlgBtns">
+      <button value="cancel" formnovalidate>キャンセル</button>
+      <button class="primary" value="ok" id="rsOk">リセットする</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
 {
@@ -214,6 +236,11 @@ let startedAt = 0, accum = 0, tick = null, starting = false;
 /* ---------- 保存・復元 ---------- */
 function save(){
   try{ localStorage.setItem(KEY, JSON.stringify({title:$('title').value, lang:$('lang').value, lines, speakers, meetingAt, summary})); }catch(e){}
+}
+// 開くたびに固まる場合の非常用：URLの末尾に ?reset を付けて開くと、保存中の文字起こしを消して起動する
+if(/[?&]reset\b/.test(location.search)){
+  try{ localStorage.removeItem(KEY); }catch(e){}
+  history.replaceState(null, '', location.pathname);
 }
 try{
   const d = JSON.parse(localStorage.getItem(KEY) || 'null');
@@ -480,6 +507,7 @@ function stop(){
   setTimeout(() => ctx?.close().catch(() => {}), 500);
 }
 function finishAudio(mr, chunks){
+  if(mr.discard) return;   // リセットで捨てた録音
   if(!chunks.length){ toast('音声データがありません', 4000); return; }
   audioBlob = new Blob(chunks, {type: mr.mimeType || 'audio/webm'});
   audioUrl = URL.createObjectURL(audioBlob); audioSaved = false;
@@ -724,7 +752,9 @@ ${transcript}
 ${extra}` : ''}`;
 }
 
+let resetGen = 0;
 async function runSummary(){
+  const gen = resetGen;
   if(aiStream) return;
   if(!lines.length) return toast('まだ文字起こしがありません');
   const key = $('apiKey').value.trim() || getKey();
@@ -771,7 +801,9 @@ async function runSummary(){
       else aiStatus('要約中にエラーが発生しました：' + (e?.message || e));
     }
   }finally{
-    aiStream = null; setAiBusy(false); save(); showSummary();
+    aiStream = null; setAiBusy(false);
+    if(gen !== resetGen){ summary = ''; aiStatus(''); }   // 要約中にリセットされた
+    save(); showSummary();
   }
 }
 $('aiRun').onclick = runSummary;
@@ -821,6 +853,46 @@ $('mailSend').onclick = () => {
   copied.then(ok => toast(cut ? (ok ? '長いため本文は途中までです。全文をコピーしたので貼り付けてください' : '長いため本文は途中までです。「テキスト保存」したファイルを添付してください')
                                : 'メール作成画面を開きました。内容を確認して送信してください', 5000));
 };
+
+/* ---------- リセット ---------- */
+function doReset({speakers: resetSpk = false, settings = false} = {}){
+  resetGen++;
+  if(aiStream) aiStream.abort();
+  if(state !== 'idle'){ if(mediaRec) mediaRec.discard = true; stop(); }
+  if(audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = null; audioBlob = null; audioSaved = true;
+  $('player').innerHTML = ''; $('btnAudio').disabled = true; $('btnWav').disabled = true;
+  lines = []; summary = ''; meetingAt = null; accum = 0; segStart = null; setInterim('');
+  $('clock').textContent = fmt(0); hist.fill(0);
+  $('title').value = ''; $('aiExtra').value = ''; aiStatus('');
+  if(resetSpk){ speakers = ['話者A','話者B']; curSpk = 0; }
+  if(settings){
+    try{ localStorage.removeItem(KEY_API); localStorage.removeItem(KEY_MAIL); }catch(e){}
+    $('apiKey').value = ''; $('mailTo').value = DEFAULT_TO; $('lang').value = 'ja-JP';
+    $('optTab').checked = false; $('optScroll').checked = true; $('keyBox').open = true;
+  }
+  save(); renderSpeakers(); renderLog(); showSummary(); setState('idle');
+  window.scrollTo({top: 0, behavior: 'smooth'});
+  toast('リセットしました');
+}
+$('btnReset').onclick = () => {
+  const warn = [];
+  if(state !== 'idle') warn.push('録音中です。リセットすると録音は止まり、音声は保存されません。');
+  else if(!audioSaved) warn.push('録音した音声がまだ保存されていません。');
+  if(aiStream) warn.push('AI要約の作成を中止します。');
+  const dlg = $('resetDlg');
+  if(typeof dlg.showModal !== 'function'){   // 古いブラウザ用
+    if(confirm('文字起こし・AI要約・録音した音声・会議名を消して、最初の状態に戻します。よろしいですか？\n' + warn.join('\n'))) doReset();
+    return;
+  }
+  $('resetWarn').textContent = warn.join(' '); $('resetWarn').hidden = !warn.length;
+  $('rsSpk').checked = false; $('rsAll').checked = false;
+  dlg.returnValue = '';
+  dlg.showModal();
+};
+$('resetDlg').addEventListener('close', () => {
+  if($('resetDlg').returnValue === 'ok') doReset({speakers: $('rsSpk').checked, settings: $('rsAll').checked});
+});
 
 renderSpeakers(); renderLog(); setState('idle'); showSummary();
 }
